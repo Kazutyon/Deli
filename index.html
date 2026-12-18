@@ -498,6 +498,12 @@
           placeholder="未設定" onchange="saveSettings()" onfocus="this.select()">
       </div>
 
+      <div class="setting-row">
+        <span class="setting-name">稼働を別の日にする間隔（時間）</span>
+        <input type="number" id="session-gap-hours" min="1" max="24" step="0.5"
+          placeholder="6" onchange="saveSettings()" onfocus="this.select()">
+      </div>
+
       <div class="setting-row" style="flex-direction:column;align-items:flex-start;gap:8px;">
         <span class="setting-name">使用する配達業者</span>
         <div style="display:flex;gap:16px;flex-wrap:wrap;">
@@ -554,7 +560,7 @@
     <!-- 4枚スタットカード -->
     <div class="stats">
       <div class="stat">
-        <div class="stat-label">今日の稼働</div>
+        <div class="stat-label" id="today-label">今日の稼働</div>
         <div class="stat-value" id="today-val">0:00</div>
         <div class="stat-sub" id="today-sub">-</div>
       </div>
@@ -564,7 +570,7 @@
         <div class="stat-sub" id="week-sub">-</div>
       </div>
       <div class="stat" onclick="switchTab('sales')" style="cursor:pointer;">
-        <div class="stat-label">今日の売上</div>
+        <div class="stat-label" id="today-sales-label">今日の売上</div>
         <div class="stat-value" id="today-sales-val" style="color:var(--blue);">¥0</div>
         <div class="stat-sub" id="today-sales-sub">-</div>
       </div>
@@ -631,6 +637,11 @@
       <button class="week-nav-btn" onclick="changeSalesDay(1)"><span>翌日</span><span class="nav-arrow">›</span></button>
     </div>
     <div class="date-label" id="sales-day-label"></div>
+    <div style="text-align:center;margin:-2px 0 10px;font-size:12px;color:#6b7280;">
+      日付を選ぶ
+      <input type="date" id="sales-day-picker" onchange="setSalesDayFromPicker(this.value)"
+        style="margin-left:6px;padding:4px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;">
+    </div>
 
     <!-- 現金収入ログ -->
     <div class="sec-label">
@@ -753,16 +764,21 @@
       </div>
       <div class="form-row">
         <div class="form-label">日付</div>
-        <input type="date" id="f-date">
+        <input type="date" id="f-date" oninput="updateModalDay()">
       </div>
       <div class="form-row">
         <div class="form-label">開始時刻</div>
-        <input type="time" id="f-start">
+        <input type="time" id="f-start" oninput="updateModalDay()">
       </div>
       <div class="form-row">
         <div class="form-label">終了時刻</div>
         <input type="time" id="f-end">
       </div>
+      <div class="form-row">
+        <div class="form-label">稼働日（シートに入る日付）</div>
+        <input type="date" id="f-day" oninput="modalDayDirty=true">
+      </div>
+      <div style="font-size:11px;color:#6b7280;margin:-4px 0 8px;">開始日と違う日に入れたい時だけ変えてください（例: 深夜1時開始を前日に入れる）</div>
       <div class="form-btns">
         <button class="btn-cancel" onclick="closeModal()">キャンセル</button>
         <button class="btn-save" onclick="saveRecord()">保存</button>
@@ -803,20 +819,22 @@ const V = {
 };
 const DAYS = ['日','月','火','水','木','金','土'];
 const V_NAMES = { 'Uber Eats': 'uber', '出前館': 'demae', 'ロケットナウ': 'rocket', 'menu': 'menu' };
-const DAY_CUTOFF_HOUR = 4; // 4:00〜翌3:59 を「同じ日」として集計（Uber締め）
+const LEGACY_CUTOFF_HOUR = 4; // 稼働日(dayKey)が保存されていない古い記録だけに使う旧ルール（4:00〜翌3:59 を同じ日）
+const DEFAULT_SESSION_GAP_HOURS = 6; // 前の稼働が終わってからこの時間あいたら、次の稼働は新しい日になる
 let cfg = {
   weekStart: 1,
   weeklyTargetHours: null,
   weeklySalesTarget: null,
   enabledVendors: ['uber','demae','rocket','menu'],
   gasUrl: '',
-  devMode: false
+  devMode: false,
+  sessionGapHours: 6
 };
 let active = null, activeStart = null;
 let records = [];
 let completing = false;
 let weekOffset = 0; // 0=今週, -1=先週 ...
-let salesDayOffset = 0; // 0=今日, -1=昨日 ...
+let salesDayKeyOverride = null; // null=今の稼働日に追従 / 'yyyy-MM-dd'=その日に固定
 let currentTab = 'active';
 let editIdx = null;
 let syncStatus = 'none';
@@ -843,7 +861,8 @@ window.DS = (function() {
       end:      r.end   instanceof Date ? r.end.toISOString()   : r.end,
       duration: r.duration || 0,
       manual:   r.manual || false,
-      pending:  r.pending || false
+      pending:  r.pending || false,
+      dayKey:   r.dayKey || null
     };
   }
 
@@ -888,7 +907,7 @@ window.DS = (function() {
         const saved = c ? JSON.parse(c) : {};
         const base = {
           weekStart: 1, weeklyTargetHours: null, weeklySalesTarget: null,
-          enabledVendors: ['uber','demae','rocket','menu'], gasUrl: '', devMode: false
+          enabledVendors: ['uber','demae','rocket','menu'], gasUrl: '', devMode: false, sessionGapHours: 6
         };
         const merged = Object.assign(base, saved);
         // 移行処理
@@ -909,7 +928,8 @@ window.DS = (function() {
           weeklySalesTarget:  data.weeklySalesTarget  ?? null,
           enabledVendors:     data.enabledVendors     ?? ['uber','demae','rocket','menu'],
           gasUrl:             data.gasUrl             ?? '',
-          devMode:            data.devMode            ?? false
+          devMode:            data.devMode            ?? false,
+          sessionGapHours:    data.sessionGapHours    ?? 6
         };
       }
     },
@@ -1092,6 +1112,8 @@ function _applyConfigToUI() {
   });
   const gasEl = document.getElementById('gas-url');
   if (gasEl) gasEl.value = cfg.gasUrl || '';
+  const sgEl = document.getElementById('session-gap-hours');
+  if (sgEl) sgEl.value = cfg.sessionGapHours != null ? cfg.sessionGapHours : DEFAULT_SESSION_GAP_HOURS;
   renderVendorGrid();
 }
 
@@ -1114,6 +1136,8 @@ function saveSettings() {
   }
   const gasEl = document.getElementById('gas-url');
   if (gasEl) cfg.gasUrl = gasEl.value;
+  const sgEl = document.getElementById('session-gap-hours');
+  if (sgEl) { const g = parseFloat(sgEl.value); cfg.sessionGapHours = (Number.isFinite(g) && g > 0) ? g : DEFAULT_SESSION_GAP_HOURS; }
   DS.saveCfg(cfg);
   updateSyncBar();
   renderVendorGrid();
@@ -1195,15 +1219,15 @@ function renderHistory() {
 
 function renderHistoryDaily() {
   const now = new Date();
-  const {start:ws,end:we} = getWeekRangeWithOffset(now, weekOffset);
+  const {start:ws,end:we} = getWeekRangeWithOffset(dayKeyDate(currentDayKey(now)), weekOffset);
   const label = document.getElementById('history-week-label');
   const suffix = weekOffset!==0 ? `（${Math.abs(weekOffset)}週${weekOffset<0?'前':'後'}）` : '';
   if (label) label.textContent = dateStr(ws)+' 〜 '+dateStr(we)+suffix;
 
-  const weekRecs = records.filter(r => r.start>=ws && r.start<=we);
+  const weekRecs = records.filter(r => recInRange(r, ws, we));
   const byDay = {};
   weekRecs.forEach(r => {
-    const dk = businessDayKey(r.start);
+    const dk = recDayKey(r);
     if (!byDay[dk]) byDay[dk] = {key:dk, items:[]};
     byDay[dk].items.push(r);
   });
@@ -1231,14 +1255,14 @@ function renderHistoryDaily() {
 function renderHistoryWeekly() {
   const weeks = {};
   records.forEach(r => {
-    const {start:ws} = getWeekRange(r.start);
+    const {start:ws} = getWeekRange(dayKeyDate(recDayKey(r)));
     const wk = toDateInput(ws);
     if (!weeks[wk]) weeks[wk] = {start:ws, sec:0, sales:0, count:0, days:new Set()};
     weeks[wk].sec += r.duration;
-    weeks[wk].days.add(businessDayKey(r.start));
+    weeks[wk].days.add(recDayKey(r));
   });
   Object.entries(earnings).forEach(([dk,e]) => {
-    const dt = new Date(dk+'T'+String(DAY_CUTOFF_HOUR).padStart(2,'0')+':00:00');
+    const dt = dayKeyDate(dk);
     const {start:ws} = getWeekRange(dt);
     const wk = toDateInput(ws);
     if (!weeks[wk]) return;
@@ -1267,9 +1291,9 @@ function renderHistoryWeekly() {
 function renderHistoryMonthly() {
   const months = {};
   records.forEach(r => {
-    const mk = businessDayKey(r.start).slice(0,7);
+    const mk = recDayKey(r).slice(0,7);
     if (!months[mk]) months[mk]={sec:0,sales:0,count:0,days:new Set()};
-    months[mk].sec+=r.duration; months[mk].days.add(businessDayKey(r.start));
+    months[mk].sec+=r.duration; months[mk].days.add(recDayKey(r));
   });
   Object.entries(earnings).forEach(([dk,e]) => {
     const mk=dk.slice(0,7);
@@ -1302,7 +1326,7 @@ function renderHistoryAll() {
   if (!records.length) { content.innerHTML='<div class="empty">記録がありません</div>'; return; }
   const byDay = {};
   records.forEach(r => {
-    const dk = businessDayKey(r.start);
+    const dk = recDayKey(r);
     if (!byDay[dk]) byDay[dk] = {key:dk, items:[]};
     byDay[dk].items.push(r);
   });
@@ -1331,7 +1355,7 @@ function renderAnalysis() {
 
 function renderAnalysisMonthly() {
   const months={};
-  records.forEach(r=>{const mk=businessDayKey(r.start).slice(0,7);if(!months[mk])months[mk]={sec:0,sales:0,count:0,days:new Set()};months[mk].sec+=r.duration;months[mk].days.add(businessDayKey(r.start));});
+  records.forEach(r=>{const mk=recDayKey(r).slice(0,7);if(!months[mk])months[mk]={sec:0,sales:0,count:0,days:new Set()};months[mk].sec+=r.duration;months[mk].days.add(recDayKey(r));});
   Object.entries(earnings).forEach(([dk,e])=>{const mk=dk.slice(0,7);if(!months[mk])return;months[mk].sales+=(e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);Object.values(e.counts||{}).forEach(c=>{months[mk].count+=(c||0);});});
   const content=document.getElementById('analysis-monthly-content');
   if(!content) return;
@@ -1390,7 +1414,7 @@ function renderAnalysisVendor() {
 
 function renderAnalysisWeekday() {
   const wdStats=Array.from({length:7},()=>({sec:0,sales:0,count:0,days:new Set()}));
-  records.forEach(r=>{const dk=businessDayKey(r.start);const wd=new Date(dk+'T00:00:00').getDay();wdStats[wd].sec+=r.duration;wdStats[wd].days.add(dk);});
+  records.forEach(r=>{const dk=recDayKey(r);const wd=new Date(dk+'T00:00:00').getDay();wdStats[wd].sec+=r.duration;wdStats[wd].days.add(dk);});
   Object.entries(earnings).forEach(([dk,e])=>{
     const wd=new Date(dk+'T00:00:00').getDay();
     const total=(e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);
@@ -1429,10 +1453,10 @@ function downloadCSV(filename, content) {
 function exportCSV(type) {
   const now = new Date();
   if (type === 'daily') {
-    const {start:ws,end:we} = getWeekRangeWithOffset(now, weekOffset);
-    const weekRecs = records.filter(r=>r.start>=ws&&r.start<=we);
+    const {start:ws,end:we} = getWeekRangeWithOffset(dayKeyDate(currentDayKey(now)), weekOffset);
+    const weekRecs = records.filter(r=>recInRange(r, ws, we));
     const byDay = {};
-    weekRecs.forEach(r=>{const dk=businessDayKey(r.start);if(!byDay[dk])byDay[dk]={sec:0,sales:0,count:0};byDay[dk].sec+=r.duration;});
+    weekRecs.forEach(r=>{const dk=recDayKey(r);if(!byDay[dk])byDay[dk]={sec:0,sales:0,count:0};byDay[dk].sec+=r.duration;});
     Object.entries(earnings).forEach(([dk,e])=>{
       if(!byDay[dk])return;
       byDay[dk].sales+=(e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);
@@ -1447,15 +1471,15 @@ function exportCSV(type) {
 
   } else if (type === 'weekly') {
     const weeks={};
-    records.forEach(r=>{const{start:ws}=getWeekRange(r.start);const wk=toDateInput(ws);if(!weeks[wk])weeks[wk]={start:ws,sec:0,sales:0,count:0,days:new Set()};weeks[wk].sec+=r.duration;weeks[wk].days.add(businessDayKey(r.start));});
-    Object.entries(earnings).forEach(([dk,e])=>{const dt=new Date(dk+'T'+String(DAY_CUTOFF_HOUR).padStart(2,'0')+':00:00');const{start:ws}=getWeekRange(dt);const wk=toDateInput(ws);if(!weeks[wk])return;weeks[wk].sales+=(e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);Object.values(e.counts||{}).forEach(c=>{weeks[wk].count+=(c||0);});});
+    records.forEach(r=>{const{start:ws}=getWeekRange(dayKeyDate(recDayKey(r)));const wk=toDateInput(ws);if(!weeks[wk])weeks[wk]={start:ws,sec:0,sales:0,count:0,days:new Set()};weeks[wk].sec+=r.duration;weeks[wk].days.add(recDayKey(r));});
+    Object.entries(earnings).forEach(([dk,e])=>{const dt=dayKeyDate(dk);const{start:ws}=getWeekRange(dt);const wk=toDateInput(ws);if(!weeks[wk])return;weeks[wk].sales+=(e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);Object.values(e.counts||{}).forEach(c=>{weeks[wk].count+=(c||0);});});
     const header='週開始日,稼働時間(h),稼働日数,件数,売上(円),時給(円/h)';
     const rows=Object.entries(weeks).sort().map(([wk,w])=>{const h=w.sec/3600;const hourly=w.sec>0?Math.round(w.sales/h):0;return[wk,h.toFixed(2),w.days.size,w.count,w.sales,hourly].join(',');});
     downloadCSV('derilog_週別.csv',[header,...rows].join('\n'));
 
   } else if (type === 'monthly') {
     const months={};
-    records.forEach(r=>{const mk=businessDayKey(r.start).slice(0,7);if(!months[mk])months[mk]={sec:0,sales:0,count:0,days:new Set()};months[mk].sec+=r.duration;months[mk].days.add(businessDayKey(r.start));});
+    records.forEach(r=>{const mk=recDayKey(r).slice(0,7);if(!months[mk])months[mk]={sec:0,sales:0,count:0,days:new Set()};months[mk].sec+=r.duration;months[mk].days.add(recDayKey(r));});
     Object.entries(earnings).forEach(([dk,e])=>{const mk=dk.slice(0,7);if(!months[mk])return;months[mk].sales+=(e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);Object.values(e.counts||{}).forEach(c=>{months[mk].count+=(c||0);});});
     const header='年月,稼働時間(h),稼働日数,件数,売上(円),時給(円/h)';
     const rows=Object.entries(months).sort().map(([mk,m])=>{const h=m.sec/3600;const hourly=m.sec>0?Math.round(m.sales/h):0;return[mk,h.toFixed(2),m.days.size,m.count,m.sales,hourly].join(',');});
@@ -1464,7 +1488,7 @@ function exportCSV(type) {
   } else if (type === 'all') {
     const header='日付,開始時刻,終了時刻,業者,稼働時間(h),手動入力';
     const rows=records.slice().sort((a,b)=>a.start-b.start).map(r=>[
-      businessDayKey(r.start),tStr(r.start),tStr(r.end),
+      recDayKey(r),tStr(r.start),tStr(r.end),
       V[r.vendor]?.name||r.vendor,(r.duration/3600).toFixed(2),r.manual?'手動':''
     ].join(','));
     downloadCSV('derilog_全記録.csv',[header,...rows].join('\n'));
@@ -1482,7 +1506,7 @@ function toggleDetail() {
 
 function updateDetailPanel() {
   const now = new Date();
-  const todayKey = businessDayKey(now);
+  const todayKey = currentDayKey(now);
   const dEarn = ensureDayEarnings(todayKey);
   const todaySalesTotal = (dEarn.uber||0)+(dEarn.demae||0)+((dEarn.rocket?.delivery||0)+(dEarn.rocket?.quest||0));
 
@@ -1496,14 +1520,14 @@ function updateDetailPanel() {
     monthDays.add(dk);
   });
   let monthWorkSec = 0;
-  records.forEach(r => { if (businessDayKey(r.start).startsWith(monthKey)) monthWorkSec += r.duration; });
+  records.forEach(r => { if (recDayKey(r).startsWith(monthKey)) monthWorkSec += r.duration; });
   const elM = document.getElementById('detail-monthly');
   const elMS = document.getElementById('detail-monthly-sub');
   if (elM) elM.textContent = money(monthSales);
   if (elMS) elMS.textContent = '稼働 ' + monthDays.size + '日 ' + fmt(monthWorkSec);
 
   // 昨日比
-  const yKey = businessDayKey(new Date(now.getTime() - 86400000));
+  const yKey = addDaysKey(todayKey, -1);
   const yE = earnings[yKey];
   const ySales = yE ? (yE.uber||0)+(yE.demae||0)+((yE.rocket?.delivery||0)+(yE.rocket?.quest||0)) : null;
   const elVsY = document.getElementById('detail-vs-yesterday');
@@ -1517,7 +1541,7 @@ function updateDetailPanel() {
   }
 
   // 先週同曜日比
-  const lwKey = businessDayKey(new Date(now.getTime() - 7*86400000));
+  const lwKey = addDaysKey(todayKey, -7);
   const lwE = earnings[lwKey];
   const lwSales = lwE ? (lwE.uber||0)+(lwE.demae||0)+((lwE.rocket?.delivery||0)+(lwE.rocket?.quest||0)) : null;
   const elVsLw = document.getElementById('detail-vs-lastweek');
@@ -1535,10 +1559,10 @@ function updateDetailPanel() {
   if (barWrap) {
     if (cfg.weeklySalesTarget) {
       barWrap.style.display = 'block';
-      const {start:ws} = getWeekRange(now);
+      const {start:ws} = getWeekRange(dayKeyDate(currentDayKey(now)));
       let weekSales = 0;
       Object.entries(earnings).forEach(([dk, e]) => {
-        const dt = new Date(dk+'T'+String(DAY_CUTOFF_HOUR).padStart(2,'0')+':00:00');
+        const dt = dayKeyDate(dk);
         if (dt >= ws) weekSales += (e.uber||0)+(e.demae||0)+((e.rocket?.delivery||0)+(e.rocket?.quest||0))+(e.menu||0);
       });
       const pct = Math.min(100, Math.round(weekSales/cfg.weeklySalesTarget*100));
@@ -1561,12 +1585,22 @@ function resetWeek() {
   if (currentTab === 'history') renderHistory(); else render();
 }
 function changeSalesDay(delta) {
-  salesDayOffset += delta;
+  salesDayKeyOverride = addDaysKey(salesShownDayKey(), delta);
   renderSalesTab();
 }
 function resetSalesDay() {
-  salesDayOffset = 0;
+  salesDayKeyOverride = null;
   renderSalesTab();
+}
+function setSalesDayFromPicker(v) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v || '')) { salesDayKeyOverride = v; renderSalesTab(); }
+}
+function appendPlusTo(btn) {
+  const inp = btn.parentElement && btn.parentElement.querySelector('input');
+  if (!inp) return;
+  if (!/\+$/.test(inp.value)) inp.value += '+';
+  inp.focus();
+  try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch(e) {}
 }
 function resetSalesDayData(dayKey) {
   if (!confirm(dayKey + ' の売上・件数データをリセットしますか？\n（稼働記録は消えません）')) return;
@@ -1607,7 +1641,7 @@ function ensureDayEarnings(dayKey) {
 }
 function setEarning(dayKey, vendor, field, value) {
   const d = ensureDayEarnings(dayKey);
-  const v = Math.max(0, Math.round(safeNum(value)));
+  const v = Math.max(0, parseMoneyExpr(value));
   if (vendor === 'rocket') {
     d.rocket[field] = v;
   } else {
@@ -1710,7 +1744,7 @@ function buildDayGroup(day, options = {}) {
 
 function getVendorWorkSeconds(dayKey, vendor) {
   return records
-    .filter(r => businessDayKey(r.start) === dayKey && r.vendor === vendor)
+    .filter(r => recDayKey(r) === dayKey && r.vendor === vendor)
     .reduce((s, r) => s + r.duration, 0);
 }
 
@@ -1849,6 +1883,7 @@ async function syncFromGAS() {
           end,
           duration,
           manual: r.manual,
+          dayKey: r.dayKey || null,
           synced: true,
           pending: false,
           estimated: (!startDt || !endDt)
@@ -1893,6 +1928,14 @@ async function syncFromGAS() {
       const existingById = new Map(records.filter(r => r && r.id).map(r => [String(r.id), r]));
       const incomingByKey = new Map(newRecords.map(r => [keyFor(r), r]).filter(([k]) => k));
 
+      // GAS側(古い版)が dayKey を返さなくても、手元の稼働日を失わないよう控えておく
+      const dayKeyByLocal = new Map();
+      for (const r of records) {
+        if (!r || !r.dayKey) continue;
+        if (r.clientId) dayKeyByLocal.set('c:' + r.clientId, r.dayKey);
+        if (r.id) dayKeyByLocal.set('i:' + r.id, r.dayKey);
+        const kk = keyFor(r); if (kk) dayKeyByLocal.set('k:' + kk, r.dayKey);
+      }
       // 既存の未同期(ローカル)は残しつつ、同期済みはincomingで差し替え
       const merged = [];
       for (const r of records) {
@@ -1972,6 +2015,11 @@ async function syncFromGAS() {
       }
       records = deduped;
       records.sort((a,b) => a.start - b.start);
+      records.forEach(r => {
+        if (r.dayKey) return;
+        r.dayKey = (r.clientId && dayKeyByLocal.get('c:' + r.clientId)) || (r.id && dayKeyByLocal.get('i:' + r.id))
+          || dayKeyByLocal.get('k:' + keyFor(r)) || null;
+      });
 
       // earnings 復元
       if (data.allEarnings && Array.isArray(data.allEarnings)) {
@@ -2029,14 +2077,11 @@ async function postToGAS(payload) {
 }
 
 function getWeekRange(now) {
-  const cur = new Date(now);
-  // 営業日（4:00締め）に合わせて「その週の開始」の 4:00 を求める
-  const shifted = new Date(cur.getTime() - DAY_CUTOFF_HOUR * 3600000);
-  shifted.setHours(0, 0, 0, 0);
-  const diff = (shifted.getDay() - cfg.weekStart + 7) % 7;
-  const start = new Date(shifted);
-  start.setDate(shifted.getDate() - diff);
-  start.setHours(DAY_CUTOFF_HOUR, 0, 0, 0);
+  // 週は暦日（0:00）で区切る。記録は稼働日(dayKey)で週に入れるので、時刻の締めは使わない
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const diff = (start.getDay() - cfg.weekStart + 7) % 7;
+  start.setDate(start.getDate() - diff);
   const end = new Date(start);
   end.setDate(start.getDate() + 7);
   end.setMilliseconds(end.getMilliseconds() - 1);
@@ -2052,11 +2097,59 @@ function getWeekRangeWithOffset(now, offsetWeeks) {
   return { start: s, end: e };
 }
 
-function businessDayKey(d) {
+// ===== 稼働日（dayKey）=====
+// 稼働日は時刻では区切らない。稼働を始めた時に決め、記録に保存する（シートもこの日付を使う）。
+//  ・前の稼働が終わってから gap（既定6時間）未満なら、前の稼働の日の続き
+//  ・gap 以上あいていたら、開始時刻の暦日が新しい稼働日
+// dayKey が無い古い記録だけ、旧ルール（4:00区切り）で日付を出す。
+function legacyDayKey(d) {
   const dt = new Date(d);
-  const shifted = new Date(dt.getTime() - DAY_CUTOFF_HOUR * 3600000);
+  const shifted = new Date(dt.getTime() - LEGACY_CUTOFF_HOUR * 3600000);
   return toDateInput(shifted); // yyyy-MM-dd
 }
+function recDayKey(r) { return (r && r.dayKey) ? r.dayKey : legacyDayKey(r.start); }
+function dayKeyDate(key) { return new Date(key + 'T12:00:00'); }
+function addDaysKey(key, n) { const d = dayKeyDate(key); d.setDate(d.getDate() + n); return toDateInput(d); }
+function sessionGapMs() {
+  const h = Number(cfg && cfg.sessionGapHours);
+  return (Number.isFinite(h) && h > 0 ? h : DEFAULT_SESSION_GAP_HOURS) * 3600000;
+}
+function dayKeyForStart(start, exceptRec) {
+  const t = new Date(start).getTime();
+  let prev = null;
+  for (const r of records) {
+    if (!r || r === exceptRec || !r.end) continue;
+    const e = new Date(r.end).getTime();
+    if (e <= t && (!prev || e > prev.e)) prev = { e, r };
+  }
+  if (prev && t - prev.e < sessionGapMs()) return recDayKey(prev.r);
+  return toDateInput(new Date(t));
+}
+function currentDayKey(now) {
+  const n = now ? new Date(now) : new Date();
+  if (active && activeStart) return dayKeyForStart(activeStart);
+  let last = null;
+  for (const r of records) {
+    if (!r || !r.end) continue;
+    const e = new Date(r.end).getTime();
+    if (!last || e > last.e) last = { e, r };
+  }
+  if (last && n.getTime() - last.e < sessionGapMs()) return recDayKey(last.r);
+  return toDateInput(n);
+}
+function recInRange(r, ws, we) {
+  const t = dayKeyDate(recDayKey(r)).getTime();
+  return t >= ws.getTime() && t <= we.getTime();
+}
+// 売上タブで表示中の日。null の間は「今の稼働日」に追従し、前日/翌日/日付指定で固定する。
+function salesShownDayKey() { return salesDayKeyOverride || currentDayKey(); }
+// 売上欄に「12309+1296」のような足し算を書ける（Uberは4:00で画面が0に戻るため）
+function parseMoneyExpr(value) {
+  const s = String(value == null ? '' : value)
+    .replace(/＋/g, '+').replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+  return s.split('+').reduce((sum, p) => sum + (parseInt(p.replace(/[^0-9]/g, ''), 10) || 0), 0);
+}
+// ===== /稼働日 =====
 function businessDayLabelFromKey(key) {
   const base = new Date(`${key}T00:00:00`);
   return `${base.getFullYear()}年${base.getMonth()+1}月${base.getDate()}日（${DAYS[base.getDay()]}）`;
@@ -2089,13 +2182,23 @@ function openModal(idx) {
     document.getElementById('f-date').value = toDateInput(r.start);
     document.getElementById('f-start').value = toTimeInput(r.start);
     document.getElementById('f-end').value = toTimeInput(r.end);
+    document.getElementById('f-day').value = recDayKey(r);
+    modalDayDirty = true; // 編集では日付を勝手に変えない
   } else {
     document.getElementById('f-vendor').value = 'uber';
     document.getElementById('f-date').value = toDateInput(now);
     document.getElementById('f-start').value = toTimeInput(now);
     document.getElementById('f-end').value = toTimeInput(now);
+    document.getElementById('f-day').value = dayKeyForStart(new Date(toDateInput(now) + 'T' + toTimeInput(now)));
+    modalDayDirty = false;
   }
   document.getElementById('modal').style.display = 'block';
+}
+let modalDayDirty = false;
+function updateModalDay() {
+  if (modalDayDirty) return;
+  const d = document.getElementById('f-date').value, t = document.getElementById('f-start').value;
+  if (d && t) document.getElementById('f-day').value = dayKeyForStart(new Date(d + 'T' + t));
 }
 
 function closeModal() {
@@ -2115,7 +2218,7 @@ function saveCashEntry() {
   const vendor = document.getElementById('cash-vendor').value;
   const amount = parseInt(document.getElementById('cash-amount').value, 10);
   if (!amount || amount <= 0) { alert('金額を入力してください'); return; }
-  const dayKey = businessDayKey(new Date());
+  const dayKey = salesShownDayKey();
   addCashEntry(dayKey, vendor, amount);
   closeCashModal();
   render();
@@ -2126,6 +2229,8 @@ async function saveRecord() {
   const date = document.getElementById('f-date').value;
   const startT = document.getElementById('f-start').value;
   const endT = document.getElementById('f-end').value;
+  const dayRaw = (document.getElementById('f-day') || {}).value || '';
+  const dayInput = /^\d{4}-\d{2}-\d{2}$/.test(dayRaw) ? dayRaw : '';
   if (!date||!startT||!endT) { alert('すべての項目を入力してください'); return; }
   const start = new Date(date+'T'+startT);
   const end = new Date(date+'T'+endT);
@@ -2137,7 +2242,7 @@ async function saveRecord() {
   if (editIdx !== null) {
     const oldRec = records[editIdx];
     const clientId = oldRec.clientId || ('manual-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-    records[editIdx] = { ...oldRec, clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl && !oldRec.id };
+    records[editIdx] = { ...oldRec, clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl && !oldRec.id, dayKey: dayInput || dayKeyForStart(start, oldRec) };
     if (cfg.gasUrl && oldRec.id) {
       syncPayload = { action:'update', id:oldRec.id, clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
       shouldSync = true;
@@ -2147,7 +2252,7 @@ async function saveRecord() {
     }
   } else {
     const clientId = 'manual-' + Date.now() + '-' + Math.random().toString(36).slice(2);
-    records.push({ clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl });
+    records.push({ clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl, dayKey: dayInput || dayKeyForStart(start) });
     records.sort((a,b) => a.start-b.start);
     if (cfg.gasUrl) {
       syncPayload = { clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
@@ -2172,9 +2277,11 @@ function startDel(v) {
     const clientId = 'local-'+Date.now()+'-'+Math.random().toString(36).slice(2);
     const currentVendor = active;
     const rec = { clientId, vendor: currentVendor, start: new Date(activeStart), end,
-                  duration: Math.floor((end-activeStart)/1000), pending: !!cfg.gasUrl };
+                  duration: Math.floor((end-activeStart)/1000), pending: !!cfg.gasUrl,
+                  dayKey: dayKeyForStart(activeStart) };
     records.push(rec);
     records.sort((a,b) => a.start-b.start);
+    DS.upsertRecord(rec).catch(function(){});
     if (cfg.gasUrl) {
       postToGAS({ clientId, service: V[currentVendor].name,
                   start: rec.start.toISOString(), end: end.toISOString() })
@@ -2206,7 +2313,8 @@ async function completeDel() {
       start: new Date(activeStart),
       end,
       duration: Math.floor((end - activeStart) / 1000),
-      pending: !!cfg.gasUrl
+      pending: !!cfg.gasUrl,
+      dayKey: dayKeyForStart(activeStart)
     };
 
     records.push(rec);
@@ -2269,17 +2377,21 @@ function recordItem(r) {
 
 function renderSalesTab() {
   const now = new Date();
-  const targetDate = new Date(now.getTime() + salesDayOffset * 86400000);
-  const dayKey = businessDayKey(targetDate);
+  const dayKey = salesShownDayKey();
+  const targetDate = dayKeyDate(dayKey);
   const dEarn = ensureDayEarnings(dayKey);
   const dayCounts = getDayCounts(dayKey);
 
   // 日付ラベル更新
   const dayLabel = document.getElementById('sales-day-label');
   if (dayLabel) {
-    const suffix = salesDayOffset === 0 ? '（今日）' : salesDayOffset === -1 ? '（昨日）' : `（${Math.abs(salesDayOffset)}日${salesDayOffset < 0 ? '前' : '後'}）`;
+    const diffDays = Math.round((targetDate - dayKeyDate(toDateInput(now))) / 86400000);
+    let suffix = diffDays === 0 ? '（今日）' : diffDays === -1 ? '（昨日）' : `（${Math.abs(diffDays)}日${diffDays < 0 ? '前' : '後'}）`;
+    if (!salesDayKeyOverride && active) suffix += ' ・稼働中';
     dayLabel.textContent = targetDate.getFullYear() + '/' + (targetDate.getMonth()+1) + '/' + targetDate.getDate() + ' ' + suffix;
   }
+  const picker = document.getElementById('sales-day-picker');
+  if (picker && document.activeElement !== picker) picker.value = dayKey;
 
   // 現金ログ
   const cashList = getDayCash(dayKey);
@@ -2324,6 +2436,8 @@ function renderSalesTab() {
           style="width:120px;text-align:right;padding:6px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px;"
           value="${moneyInputValue(dEarn.uber)}" onfocus="this.select()"
           oninput="setEarning('${dayKey}','uber',null,this.value)">
+        <button type="button" onclick="appendPlusTo(this)" title="足し算で入れる（例: 12309+1296）"
+          style="padding:4px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-size:14px;font-weight:800;cursor:pointer;">＋</button>
         <span style="color:#888;font-size:11px;">円</span>
       </div>`;
     if (enabled.includes('demae')) rows += `
@@ -2335,6 +2449,8 @@ function renderSalesTab() {
           style="width:120px;text-align:right;padding:6px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px;"
           value="${moneyInputValue(dEarn.demae)}" onfocus="this.select()"
           oninput="setEarning('${dayKey}','demae',null,this.value)">
+        <button type="button" onclick="appendPlusTo(this)" title="足し算で入れる（例: 12309+1296）"
+          style="padding:4px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-size:14px;font-weight:800;cursor:pointer;">＋</button>
         <span style="color:#888;font-size:11px;">円</span>
       </div>`;
     if (enabled.includes('rocket')) rows += `
@@ -2364,6 +2480,8 @@ function renderSalesTab() {
           style="width:120px;text-align:right;padding:6px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px;"
           value="${moneyInputValue(dEarn.menu)}" onfocus="this.select()"
           oninput="setEarning('${dayKey}','menu',null,this.value)">
+        <button type="button" onclick="appendPlusTo(this)" title="足し算で入れる（例: 12309+1296）"
+          style="padding:4px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-size:14px;font-weight:800;cursor:pointer;">＋</button>
         <span style="color:#888;font-size:11px;">円</span>
       </div>`;
     earningsArea.innerHTML = `<div style="background:#fff;border:1px solid #edf0f3;border-radius:12px;padding:12px;">${rows}</div>`;
@@ -2425,14 +2543,18 @@ function renderSalesTab() {
 function render() {
   const now = new Date();
   const elapsed=(active&&activeStart)?Math.floor((now-activeStart)/1000):0;
-  const todayKey = businessDayKey(now);
+  const todayKey = currentDayKey(now);
 
-  const todayRecs=records.filter(r=>businessDayKey(r.start)===todayKey);
-  const activeIsToday = active && activeStart && businessDayKey(activeStart)===todayKey;
+  const todayRecs=records.filter(r=>recDayKey(r)===todayKey);
+  const activeIsToday = !!(active && activeStart);
   const todaySec=todayRecs.reduce((s,r)=>s+r.duration,0)+(activeIsToday?elapsed:0);
   const byV={};
   todayRecs.forEach(r=>{byV[r.vendor]=(byV[r.vendor]||0)+r.duration;});
   if(activeIsToday)byV[active]=(byV[active]||0)+elapsed;
+  const calToday = toDateInput(now);
+  const dayLabelTxt = todayKey === calToday ? '今日' : dateStr(dayKeyDate(todayKey));
+  const lblA = document.getElementById('today-label'); if (lblA) lblA.textContent = dayLabelTxt + 'の稼働';
+  const lblS = document.getElementById('today-sales-label'); if (lblS) lblS.textContent = dayLabelTxt + 'の売上';
   document.getElementById('today-val').textContent=fmt(todaySec);
   const parts=Object.keys(byV).filter(v=>byV[v]>0).map(v=>V[v].name.replace('Uber Eats','Uber')+' '+fmt(byV[v]));
   document.getElementById('today-sub').textContent=parts.join(' / ')||'-';
@@ -2468,9 +2590,9 @@ function render() {
     el_summary.textContent = '今日 ' + todayRecs.length + '件 / 計 ' + fmt(todaySec) + ' ▸ 記録を見る';
   }
 
-  const {start:ws,end:we}=getWeekRange(now);
-  const weekRecs=records.filter(r=>r.start>=ws&&r.start<=we);
-  const weekSec=weekRecs.reduce((s,r)=>s+r.duration,0)+(active&&activeStart>=ws?elapsed:0);
+  const {start:ws,end:we}=getWeekRange(dayKeyDate(currentDayKey(now)));
+  const weekRecs=records.filter(r=>recInRange(r, ws, we));
+  const weekSec=weekRecs.reduce((s,r)=>s+r.duration,0)+(active&&activeStart?elapsed:0);
   const weekCardLabel = document.getElementById('week-card-label');
   if (cfg.weeklyTargetHours) {
     const maxSec = cfg.weeklyTargetHours * 3600;
