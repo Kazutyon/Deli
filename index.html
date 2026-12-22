@@ -883,17 +883,22 @@ window.DS = (function() {
       // メモリ上のデータをリセット
       records  = [];
       earnings = {};
+      // 稼働中タイマーは localStorage の fdc_active から復元する(スワイプ終了・再起動対策)
       active   = null; activeStart = null;
-      try { localStorage.removeItem('fdc_active'); } catch(e) {}
+      try {
+        const sa = localStorage.getItem('fdc_active');
+        if (sa) {
+          const ad = JSON.parse(sa);
+          const st = new Date(ad.start);
+          if (ad && V[ad.vendor] && !isNaN(st.getTime())) { active = ad.vendor; activeStart = st; }
+        }
+      } catch(e) {}
 
       // データ読み込み
       try {
         cfg      = await this.loadCfg();
         records  = await this.loadRecords();
         earnings = await this.loadEarnings();
-        // fdc_active（タイマー）は常に localStorage から
-        const a = localStorage.getItem('fdc_active');
-        if (a) { const ad = JSON.parse(a); active = ad.vendor; activeStart = new Date(ad.start); }
       } catch(e) { console.error('[DS.init] load error:', e); }
 
       // 設定パネルの UI を更新
@@ -2268,6 +2273,13 @@ async function saveRecord() {
   }
 }
 
+function persistActive() {
+  try {
+    if (active && activeStart) localStorage.setItem('fdc_active', JSON.stringify({ vendor: active, start: activeStart.toISOString() }));
+    else localStorage.removeItem('fdc_active');
+  } catch(e) {}
+}
+
 function startDel(v) {
   if (completing) return;
   if (!getEnabledVendors().includes(v)) return;
@@ -2291,6 +2303,7 @@ function startDel(v) {
   }
   if (active) return;
   active = v; activeStart = new Date();
+  persistActive();
   render();
 }
 
@@ -2335,6 +2348,7 @@ async function completeDel() {
       if (el) el.className = 'vbtn';
     });
     active = null; activeStart = null;
+    persistActive();
     DS.upsertRecord(rec).catch(function(){});
     render();
   } finally {
@@ -2633,12 +2647,8 @@ DS.init(null).then(function() {
 updateSyncBar();
 if(cfg.gasUrl) syncFromGAS();
 setInterval(function() {
-  // fdc_active（タイマー中断回復用）のみ毎秒保存
-  if (active) {
-    try {
-      localStorage.setItem('fdc_active', JSON.stringify({ vendor: active, start: activeStart.toISOString() }));
-    } catch(e) {}
-  }
+  // fdc_active（タイマー中断回復用）を毎秒保存(終了していれば削除)
+  persistActive();
   render();
 }, 1000);
 render();
