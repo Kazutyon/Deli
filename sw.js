@@ -1,4 +1,4 @@
-const CACHE = 'derilog-v3';
+const CACHE = 'derilog-v4';
 const ASSETS = [
   '/Deli/',
   '/Deli/index.html',

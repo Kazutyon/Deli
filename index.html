@@ -2243,11 +2243,13 @@ async function saveRecord() {
   const duration = Math.floor((end-start)/1000);
   let syncPayload = null;
   let shouldSync = false;
+  let savedRec = null; // Firestoreへ保存する記録そのもの（並べ替え後に「末尾」で探さない）
 
   if (editIdx !== null) {
     const oldRec = records[editIdx];
     const clientId = oldRec.clientId || ('manual-' + Date.now() + '-' + Math.random().toString(36).slice(2));
     records[editIdx] = { ...oldRec, clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl && !oldRec.id, dayKey: dayInput || dayKeyForStart(start, oldRec) };
+    savedRec = records[editIdx];
     if (cfg.gasUrl && oldRec.id) {
       syncPayload = { action:'update', id:oldRec.id, clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
       shouldSync = true;
@@ -2257,14 +2259,15 @@ async function saveRecord() {
     }
   } else {
     const clientId = 'manual-' + Date.now() + '-' + Math.random().toString(36).slice(2);
-    records.push({ clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl, dayKey: dayInput || dayKeyForStart(start) });
+    savedRec = { clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl, dayKey: dayInput || dayKeyForStart(start) };
+    records.push(savedRec);
     records.sort((a,b) => a.start-b.start);
     if (cfg.gasUrl) {
       syncPayload = { clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
       shouldSync = true;
     }
   }
-  DS.upsertRecord(records[editIdx !== null ? editIdx : records.length - 1]).catch(function(){});
+  DS.upsertRecord(savedRec).catch(function(){});
   closeModal();
   render();
   if (shouldSync && syncPayload) {
