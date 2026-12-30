@@ -1611,7 +1611,6 @@ function resetSalesDayData(dayKey) {
   if (!confirm(dayKey + ' の売上・件数データをリセットしますか？\n（稼働記録は消えません）')) return;
   delete earnings[dayKey];
   DS.upsertEarnings(dayKey, {}).catch(function(){});
-  if (cfg.gasUrl) scheduleEarningsSave(dayKey);
   renderSalesTab();
 }
 
@@ -1652,7 +1651,6 @@ function setEarning(dayKey, vendor, field, value) {
   } else {
     d[vendor] = v;
   }
-  scheduleEarningsSave(dayKey);
   DS.upsertEarnings(dayKey, earnings[dayKey] || {}).catch(function(){});
   render();
 }
@@ -1663,14 +1661,12 @@ function getDayCash(dayKey) {
 
 function addCashEntry(dayKey, vendor, amount) {
   getDayCash(dayKey).push({ ts: Date.now(), vendor, amount: Math.max(0, Math.round(safeNum(amount))) });
-  scheduleEarningsSave(dayKey);
   DS.upsertEarnings(dayKey, earnings[dayKey] || {}).catch(function(){});
 }
 
 function removeCashEntry(dayKey, idx) {
   const list = getDayCash(dayKey);
   if (idx >= 0 && idx < list.length) list.splice(idx, 1);
-  scheduleEarningsSave(dayKey);
   DS.upsertEarnings(dayKey, earnings[dayKey] || {}).catch(function(){});
 }
 
@@ -2052,35 +2048,6 @@ async function syncFromGAS() {
   }
 }
 
-async function postToGAS(payload) {
-  if (!cfg.gasUrl) return false;
-  console.log('postToGAS payload:', payload);
-  try {
-    const res = await fetch(cfg.gasUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify(payload)
-    });
-    const text = await res.text();
-    console.log('postToGAS response:', { ok: res.ok, status: res.status, text });
-    if (!res.ok) return false;
-    if (!text) return true;
-    try {
-      const data = JSON.parse(text);
-      if (data && data.status === 'error') {
-        console.error('GAS error response:', data);
-        return false;
-      }
-    } catch (parseError) {
-      console.warn('postToGAS response parse failed:', parseError, text);
-    }
-    return true;
-  } catch(e) {
-    console.error('postToGAS failed:', e);
-    return false;
-  }
-}
-
 function getWeekRange(now) {
   // 週は暦日（0:00）で区切る。記録は稼働日(dayKey)で週に入れるので、時刻の締めは使わない
   const start = new Date(now);
@@ -2241,39 +2208,22 @@ async function saveRecord() {
   const end = new Date(date+'T'+endT);
   if (end <= start) end.setDate(end.getDate() + 1);
   const duration = Math.floor((end-start)/1000);
-  let syncPayload = null;
-  let shouldSync = false;
   let savedRec = null; // Firestoreへ保存する記録そのもの（並べ替え後に「末尾」で探さない）
 
   if (editIdx !== null) {
     const oldRec = records[editIdx];
     const clientId = oldRec.clientId || ('manual-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-    records[editIdx] = { ...oldRec, clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl && !oldRec.id, dayKey: dayInput || dayKeyForStart(start, oldRec) };
+    records[editIdx] = { ...oldRec, clientId, vendor, start, end, duration, manual: true, pending: false, dayKey: dayInput || dayKeyForStart(start, oldRec) };
     savedRec = records[editIdx];
-    if (cfg.gasUrl && oldRec.id) {
-      syncPayload = { action:'update', id:oldRec.id, clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
-      shouldSync = true;
-    } else if (cfg.gasUrl) {
-      syncPayload = { clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
-      shouldSync = true;
-    }
   } else {
     const clientId = 'manual-' + Date.now() + '-' + Math.random().toString(36).slice(2);
-    savedRec = { clientId, vendor, start, end, duration, manual: true, pending: !!cfg.gasUrl, dayKey: dayInput || dayKeyForStart(start) };
+    savedRec = { clientId, vendor, start, end, duration, manual: true, pending: false, dayKey: dayInput || dayKeyForStart(start) };
     records.push(savedRec);
     records.sort((a,b) => a.start-b.start);
-    if (cfg.gasUrl) {
-      syncPayload = { clientId, service:V[vendor].name, start:start.toISOString(), end:end.toISOString(), manual:true };
-      shouldSync = true;
-    }
   }
   DS.upsertRecord(savedRec).catch(function(){});
   closeModal();
   render();
-  if (shouldSync && syncPayload) {
-    await postToGAS(syncPayload);
-    setTimeout(syncFromGAS, 1500);
-  }
 }
 
 function persistActive() {
@@ -2292,16 +2242,11 @@ function startDel(v) {
     const clientId = 'local-'+Date.now()+'-'+Math.random().toString(36).slice(2);
     const currentVendor = active;
     const rec = { clientId, vendor: currentVendor, start: new Date(activeStart), end,
-                  duration: Math.floor((end-activeStart)/1000), pending: !!cfg.gasUrl,
+                  duration: Math.floor((end-activeStart)/1000), pending: false,
                   dayKey: dayKeyForStart(activeStart) };
     records.push(rec);
     records.sort((a,b) => a.start-b.start);
     DS.upsertRecord(rec).catch(function(){});
-    if (cfg.gasUrl) {
-      postToGAS({ clientId, service: V[currentVendor].name,
-                  start: rec.start.toISOString(), end: end.toISOString() })
-        .then(() => setTimeout(syncFromGAS, 1500));
-    }
     active = null; activeStart = null;
   }
   if (active) return;
@@ -2329,22 +2274,12 @@ async function completeDel() {
       start: new Date(activeStart),
       end,
       duration: Math.floor((end - activeStart) / 1000),
-      pending: !!cfg.gasUrl,
+      pending: false,
       dayKey: dayKeyForStart(activeStart)
     };
 
     records.push(rec);
     records.sort((a,b) => a.start-b.start);
-
-    if (cfg.gasUrl) {
-      await postToGAS({
-        clientId,
-        service: V[currentVendor].name,
-        start: rec.start.toISOString(),
-        end: end.toISOString()
-      });
-      setTimeout(syncFromGAS, 1500);
-    }
 
     getEnabledVendors().forEach(x => {
       const el = document.getElementById('vbtn-'+x);
@@ -2362,10 +2297,6 @@ async function completeDel() {
 async function deleteRecord(idx) {
   if (!confirm('この記録を削除しますか？')) return;
   const rec = records[idx];
-  if (cfg.gasUrl && rec.id) {
-    await postToGAS({ action:'delete', id:rec.id });
-    setTimeout(syncFromGAS, 1500);
-  }
   records.splice(idx, 1);
   DS.deleteRecord(rec.id || rec.clientId).catch(function(){});
   render();
@@ -2519,7 +2450,7 @@ function renderSalesTab() {
           <input type="number" min="0" value="${dayCounts[v]||0}"
             style="width:60px;text-align:right;padding:5px 8px;border:1px solid #e2e8f0;border-radius:8px;font-size:14px;"
             onfocus="this.select()"
-            oninput="getDayCounts('${dayKey}')['${v}']=parseInt(this.value)||0;scheduleEarningsSave('${dayKey}');DS.upsertEarnings('${dayKey}', earnings['${dayKey}']||{}).catch(function(){});">
+            oninput="getDayCounts('${dayKey}')['${v}']=parseInt(this.value)||0;DS.upsertEarnings('${dayKey}', earnings['${dayKey}']||{}).catch(function(){});">
         </div>`).join('')}
     </div>`;
   }
@@ -2657,29 +2588,6 @@ setInterval(function() {
 render();
 
 // ===== earnings 自動保存 =====
-var _earningsSaveTimer = null;
-function scheduleEarningsSave(dayKey) {
-  clearTimeout(_earningsSaveTimer);
-  _earningsSaveTimer = setTimeout(function() { saveEarningsToGAS(dayKey); }, 2000);
-}
-async function saveEarningsToGAS(dayKey) {
-  if (!cfg.gasUrl) return;
-  try {
-    const d = ensureDayEarnings(dayKey);
-    await postToGAS({
-      action: 'saveEarnings',
-      date: dayKey,
-      uber:   { sales: d.uber  || 0, cash: getDayCashTotal(dayKey, 'uber'),  count: (d.counts && d.counts.uber)   || 0 },
-      demae:  { sales: d.demae || 0, cash: getDayCashTotal(dayKey, 'demae'), count: (d.counts && d.counts.demae)  || 0 },
-      rocket: { delivery: (d.rocket && d.rocket.delivery) || 0,
-                quest:    (d.rocket && d.rocket.quest)    || 0,
-                count:    (d.counts && d.counts.rocket)   || 0 },
-      cashLog: d.cashLog || []
-    });
-  } catch(e) {
-    console.error('[earnings save] GAS保存エラー:', e);
-  }
-}
 // ===== /earnings 自動保存 =====
 
 // ===== Firebase Auth =====
